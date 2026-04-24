@@ -1,0 +1,92 @@
+name: 'Claude PR Review'
+description: 'AI-powered pull request reviews using Claude Sonnet. Structured feedback, confidence scoring, cost tracking. Zero Python deps.'
+author: 'ThinkKits'
+
+branding:
+  icon: 'git-pull-request'
+  color: 'purple'
+
+inputs:
+  github-token:
+    description: 'GitHub token for reading PR diffs and (optionally) posting the review as a comment'
+    required: true
+    default: ${{ github.token }}
+  anthropic-api-key:
+    description: 'Anthropic API key (https://console.anthropic.com). BYOK — you pay Anthropic directly.'
+    required: true
+  pr-url:
+    description: 'PR URL to review. Auto-detected on pull_request events.'
+    required: false
+  post-comment:
+    description: 'Post the review as a PR comment (true/false)'
+    required: false
+    default: 'true'
+  output-file:
+    description: 'Optional path to save the review to a file'
+    required: false
+  model:
+    description: 'Claude model to use (default: claude-sonnet-4-20250514)'
+    required: false
+    default: 'claude-sonnet-4-20250514'
+
+outputs:
+  review:
+    description: 'Full generated review text (markdown)'
+    value: ${{ steps.run.outputs.review }}
+  confidence:
+    description: 'Confidence score: HIGH / MEDIUM / LOW'
+    value: ${{ steps.run.outputs.confidence }}
+  verdict:
+    description: 'Verdict: APPROVE / COMMENT / REQUEST_CHANGES'
+    value: ${{ steps.run.outputs.verdict }}
+  cost-usd:
+    description: 'Estimated cost of this review in USD'
+    value: ${{ steps.run.outputs.cost-usd }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    - name: Run Claude PR Review
+      id: run
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        CLAUDE_MODEL: ${{ inputs.model }}
+      run: |
+        set -e
+
+        if [ -z "${{ inputs.pr-url }}" ]; then
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PR_URL="${{ github.event.pull_request.html_url }}"
+          else
+            echo "::error::pr-url input is required when not running on a pull_request event"
+            exit 1
+          fi
+        else
+          PR_URL="${{ inputs.pr-url }}"
+        fi
+
+        echo "Reviewing $PR_URL"
+
+        ARGS="--pr $PR_URL --show-cost"
+        if [ "${{ inputs.post-comment }}" = "true" ]; then
+          ARGS="$ARGS --post"
+        fi
+        if [ -n "${{ inputs.output-file }}" ]; then
+          ARGS="$ARGS --output ${{ inputs.output-file }}"
+        fi
+
+        python3 "${{ github.action_path }}/claude_pr_review.py" $ARGS | tee /tmp/pr-review.out
+
+        grep -E '^(confidence|verdict|cost-usd)=' /tmp/pr-review.out >> "$GITHUB_OUTPUT" || true
+        {
+          echo 'review<<__EOF_REVIEW__'
+          cat /tmp/pr-review.out
+          echo '__EOF_REVIEW__'
+        } >> "$GITHUB_OUTPUT"
