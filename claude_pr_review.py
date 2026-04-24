@@ -22,9 +22,9 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, Tuple, Optional, Union, cast
-from urllib import request, error
 from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple, Union, cast
+from urllib import error, request
 
 UTC = timezone.utc
 
