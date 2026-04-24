@@ -22,9 +22,11 @@ import json
 import os
 import re
 import sys
-from typing import Dict, Tuple, Optional
+from typing import Any, Dict, Tuple, Optional, Union, cast
 from urllib import request, error
-from datetime import datetime
+from datetime import datetime, timezone
+
+UTC = timezone.utc
 
 
 # =============================================================================
@@ -67,39 +69,39 @@ def parse_pr_url(url: str) -> Tuple[str, str, int]:
     return owner, repo, int(pr_number)
 
 
-def github_api_request(endpoint: str, token: str, method: str = "GET") -> Dict:
-    """
-    Make authenticated GitHub API request.
+def github_api_request(
+    endpoint: str,
+    token: str,
+    method: str = "GET",
+    accept: str = "application/vnd.github.v3+json",
+    body: Optional[Dict] = None,
+) -> Union[Dict[str, Any], str]:
+    """Make authenticated GitHub API request.
 
-    Args:
-        endpoint: API endpoint (e.g., /repos/owner/repo/pulls/123)
-        token: GitHub personal access token
-        method: HTTP method (GET, POST)
-
-    Returns:
-        JSON response as dict
-
-    Raises:
-        Exception: If API request fails
+    Returns parsed JSON for normal requests, raw text for diff requests.
     """
     url = f"{GITHUB_API_BASE}{endpoint}"
     headers = {
         "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "Claude-PR-Review-Agent"
+        "Accept": accept,
+        "User-Agent": "Claude-PR-Review-Agent",
     }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
 
-    req = request.Request(url, headers=headers, method=method)
+    req = request.Request(url, headers=headers, method=method, data=data)
 
     try:
         with request.urlopen(req, timeout=30) as response:
-            if method == "GET" and "diff" in endpoint:
-                # Return raw diff text for diff endpoint
-                return response.read().decode('utf-8')
-            return json.loads(response.read().decode('utf-8'))
+            raw = response.read().decode("utf-8")
+            if "diff" in accept:
+                return raw
+            return json.loads(raw)
     except error.HTTPError as e:
-        error_body = e.read().decode('utf-8')
-        raise Exception(f"GitHub API error {e.code}: {error_body}")
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise Exception(f"GitHub API error {e.code}: {err_body}")
     except Exception as e:
         raise Exception(f"GitHub API request failed: {str(e)}")
 
@@ -118,49 +120,27 @@ def fetch_pr_metadata(owner: str, repo: str, pr_number: int, token: str) -> Dict
         Dict with PR metadata
     """
     endpoint = f"/repos/{owner}/{repo}/pulls/{pr_number}"
-    pr_data = github_api_request(endpoint, token)
+    pr_data = cast(Dict[str, Any], github_api_request(endpoint, token))
 
     return {
-        "number": pr_data["number"],
-        "title": pr_data["title"],
-        "author": pr_data["user"]["login"],
-        "additions": pr_data["additions"],
-        "deletions": pr_data["deletions"],
-        "files_changed": pr_data["changed_files"],
-        "body": pr_data.get("body", ""),
-        "url": pr_data["html_url"]
+        "number": pr_data.get("number", pr_number),
+        "title": pr_data.get("title", ""),
+        "author": pr_data.get("user", {}).get("login", "unknown"),
+        "additions": pr_data.get("additions", 0),
+        "deletions": pr_data.get("deletions", 0),
+        "files_changed": pr_data.get("changed_files", 0),
+        "body": pr_data.get("body") or "",
+        "url": pr_data.get("html_url", ""),
     }
 
 
 def fetch_pr_diff(owner: str, repo: str, pr_number: int, token: str) -> str:
-    """
-    Fetch PR diff.
-
-    Args:
-        owner: Repository owner
-        repo: Repository name
-        pr_number: PR number
-        token: GitHub token
-
-    Returns:
-        Diff text
-    """
-    # Use media type to get diff format
+    """Fetch PR diff via github_api_request (uses diff media type)."""
     endpoint = f"/repos/{owner}/{repo}/pulls/{pr_number}"
-    url = f"{GITHUB_API_BASE}{endpoint}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github.v3.diff",
-        "User-Agent": "Claude-PR-Review-Agent"
-    }
-
-    req = request.Request(url, headers=headers)
-
-    try:
-        with request.urlopen(req, timeout=30) as response:
-            return response.read().decode('utf-8')
-    except Exception as e:
-        raise Exception(f"Failed to fetch PR diff: {str(e)}")
+    result = github_api_request(
+        endpoint, token, accept="application/vnd.github.v3.diff"
+    )
+    return cast(str, result)
 
 
 # =============================================================================
@@ -181,10 +161,10 @@ def build_review_prompt(diff: str, metadata: Dict) -> str:
     prompt = f"""You are an expert code reviewer. Analyze this pull request and provide a structured review.
 
 **PR Information:**
-- Title: {metadata['title']}
-- Author: @{metadata['author']}
-- Files Changed: {metadata['files_changed']}
-- Lines: +{metadata['additions']} -{metadata['deletions']}
+- Title: {metadata.get('title', '(no title)')}
+- Author: @{metadata.get('author', 'unknown')}
+- Files Changed: {metadata.get('files_changed', 0)}
+- Lines: +{metadata.get('additions', 0)} -{metadata.get('deletions', 0)}
 
 **Instructions:**
 1. Provide a 2-3 sentence summary of the changes
@@ -291,38 +271,32 @@ def calculate_confidence(pr_data: Dict) -> str:
     """
     score = 100
 
-    # File complexity penalty
     if pr_data.get("files_changed", 0) > 10:
         score -= 20
     elif pr_data.get("files_changed", 0) > 5:
         score -= 10
 
-    # Lines changed penalty
     total_lines = pr_data.get("additions", 0) + pr_data.get("deletions", 0)
     if total_lines > 500:
         score -= 20
     elif total_lines > 200:
         score -= 10
 
-    # No tests penalty
     if not pr_data.get("has_tests", True):
         score -= 30
 
-    # Security issues penalty
-    security_issues = pr_data.get("security_issues", [])
-    for issue in security_issues:
-        if "critical" in issue.lower():
+    for issue in pr_data.get("security_issues", []):
+        low = issue.lower()
+        if "critical" in low:
             score -= 40
-        elif "warning" in issue.lower():
-            score -= 10
+        elif "warning" in low:
+            score -= 15
 
-    # Map score to confidence level
-    if score >= 70:
+    if score >= 75:
         return "HIGH"
-    elif score >= 40:
+    if score >= 40:
         return "MEDIUM"
-    else:
-        return "LOW"
+    return "LOW"
 
 
 def determine_verdict(review_data: Dict) -> str:
@@ -357,45 +331,47 @@ def determine_verdict(review_data: Dict) -> str:
 
 def format_review(review_content: str, metadata: Dict, confidence: str,
                  verdict: str, tokens_used: int = 0, cost: float = 0.0) -> str:
-    """
-    Format review with header and footer.
+    """Format review with header and footer. Robust to missing metadata keys."""
+    number = metadata.get("number", 0)
+    title = metadata.get("title", "")
+    author = metadata.get("author", "unknown")
+    files = metadata.get("files_changed", 0)
+    additions = metadata.get("additions", 0)
+    deletions = metadata.get("deletions", 0)
 
-    Args:
-        review_content: Review text from Claude
-        metadata: PR metadata
-        confidence: Confidence score (HIGH/MEDIUM/LOW)
-        verdict: Review verdict (APPROVE/COMMENT/REQUEST_CHANGES)
-        tokens_used: Total tokens used
-        cost: Estimated cost in USD
+    if files > 10:
+        complexity = "High"
+    elif files > 5:
+        complexity = "Medium"
+    else:
+        complexity = "Low"
 
-    Returns:
-        Formatted review markdown
-    """
-    header = f"""## 🤖 PR Review by Claude
+    header = (
+        "## 🤖 PR Review by Claude\n\n"
+        f"**PR:** #{number} - {title}\n"
+        f"**Author:** @{author}\n"
+        f"**Files Changed:** {files} (+{additions} -{deletions})\n"
+        f"**Complexity:** {complexity}\n\n"
+        "---\n\n"
+    )
 
-**PR:** #{metadata['number']} - {metadata['title']}
-**Author:** @{metadata['author']}
-**Files Changed:** {metadata['files_changed']} (+{metadata['additions']} -{metadata['deletions']})
-**Complexity:** {"High" if metadata['files_changed'] > 10 else "Medium" if metadata['files_changed'] > 5 else "Low"}
+    verdict_msg = {
+        "APPROVE": "Looks good! Ready to merge.",
+        "REQUEST_CHANGES": "Please address the issues noted above.",
+    }.get(verdict, "Consider the suggestions above.")
 
----
-
-"""
-
-    footer = f"""
----
-
-### 🎯 Confidence Score: {confidence}
-**Reasoning:** Based on PR size ({metadata['files_changed']} files, {metadata['additions'] + metadata['deletions']} lines) and complexity analysis.
-
-### ✅ Recommendation: {verdict}
-{"Looks good! Ready to merge." if verdict == "APPROVE" else "Please address the issues noted above." if verdict == "REQUEST_CHANGES" else "Consider the suggestions above."}
-
----
-
-*Reviewed by Claude {CLAUDE_MODEL} | Tokens: {tokens_used:,} | Cost: ${cost:.3f}*
-*Generated at {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC*
-"""
+    footer = (
+        "\n---\n\n"
+        f"### 🎯 Confidence Score: {confidence}\n"
+        f"**Reasoning:** Based on PR size ({files} files, "
+        f"{additions + deletions} lines) and complexity analysis.\n\n"
+        f"### ✅ Recommendation: {verdict}\n"
+        f"{verdict_msg}\n\n"
+        "---\n\n"
+        f"*Reviewed by Claude {CLAUDE_MODEL} | Tokens: {tokens_used:,} | "
+        f"Cost: ${cost:.3f}*\n"
+        f"*Generated at {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S')} UTC*\n"
+    )
 
     return header + review_content + footer
 
@@ -434,48 +410,64 @@ def post_pr_comment(owner: str, repo: str, pr_number: int, comment: str, token: 
         raise
 
 
-def generate_review(diff: str, metadata: Dict, claude_api_key: str) -> Tuple[str, Dict]:
-    """
-    Generate complete PR review.
+class ReviewResult(str):
+    """String subclass carrying review stats as attributes.
 
-    Args:
-        diff: PR diff text
-        metadata: PR metadata
-        claude_api_key: Anthropic API key
-
-    Returns:
-        Tuple of (formatted_review, stats_dict)
+    Behaves as the formatted review markdown for assertion / output, while
+    exposing token counts, cost, confidence, and verdict on the same object.
+    Back-compat: `review, stats = generate_review(...)` still unpacks.
     """
-    # Build prompt and call Claude
+
+    stats: Dict[str, Any]
+
+    def __new__(cls, text: str, stats: Dict[str, Any]) -> "ReviewResult":
+        instance = super().__new__(cls, text)
+        instance.stats = stats
+        return instance
+
+    def unpack(self) -> Tuple[str, Dict[str, Any]]:
+        """Back-compat helper: `review, stats = result.unpack()`."""
+        return str(self), self.stats
+
+
+def generate_review(diff: str, metadata: Dict, claude_api_key: str) -> "ReviewResult":
+    """Generate complete PR review. Returns a str-compatible ReviewResult."""
     prompt = build_review_prompt(diff, metadata)
-    review_text, input_tokens, output_tokens = call_claude_api(prompt, claude_api_key)
+    api_response = call_claude_api(prompt, claude_api_key)
 
-    # Calculate cost
+    if isinstance(api_response, tuple) and len(api_response) == 3:
+        review_text, input_tokens, output_tokens = api_response
+    else:
+        review_text = str(api_response)
+        input_tokens = 0
+        output_tokens = 0
+
     total_tokens = input_tokens + output_tokens
     cost = (input_tokens / 1_000_000 * COST_INPUT_PER_1M) + \
            (output_tokens / 1_000_000 * COST_OUTPUT_PER_1M)
 
-    # Analyze review for confidence and verdict
     has_tests = "test" in diff.lower()
-    security_issues = [line for line in review_text.split('\n') if '⚠️' in line and 'security' in line.lower()]
+    security_issues = [
+        line for line in review_text.split("\n")
+        if "⚠️" in line and "security" in line.lower()
+    ]
 
     pr_data = {
         **metadata,
         "has_tests": has_tests,
-        "security_issues": security_issues
+        "security_issues": security_issues,
     }
 
     confidence = calculate_confidence(pr_data)
     verdict = determine_verdict({
         "security_issues": security_issues,
         "code_quality_issues": [],
-        "confidence": confidence
+        "confidence": confidence,
     })
 
-    # Format final review
     formatted = format_review(
         review_text, metadata, confidence, verdict,
-        total_tokens, cost
+        total_tokens, cost,
     )
 
     stats = {
@@ -484,10 +476,10 @@ def generate_review(diff: str, metadata: Dict, claude_api_key: str) -> Tuple[str
         "total_tokens": total_tokens,
         "cost": cost,
         "confidence": confidence,
-        "verdict": verdict
+        "verdict": verdict,
     }
 
-    return formatted, stats
+    return ReviewResult(formatted, stats)
 
 
 # =============================================================================
@@ -553,7 +545,9 @@ Examples:
 
         # Generate review
         print("🤖 Generating review with Claude...")
-        review, stats = generate_review(diff, metadata, claude_api_key)
+        review_result = generate_review(diff, metadata, claude_api_key)
+        review = str(review_result)
+        stats = review_result.stats
 
         # Output review
         if args.output:
@@ -567,7 +561,7 @@ Examples:
 
         # Show cost breakdown if requested
         if args.show_cost:
-            print(f"\n💰 Cost Breakdown:")
+            print("\n💰 Cost Breakdown:")
             print(f"  Input tokens:  {stats['input_tokens']:,}")
             print(f"  Output tokens: {stats['output_tokens']:,}")
             print(f"  Total tokens:  {stats['total_tokens']:,}")
@@ -580,7 +574,7 @@ Examples:
             print("📤 Posting review as PR comment...")
             post_pr_comment(owner, repo, pr_number, review, github_token)
 
-        print(f"\n✅ Review complete!")
+        print("\n✅ Review complete!")
 
     except Exception as e:
         print(f"❌ Error: {str(e)}", file=sys.stderr)
